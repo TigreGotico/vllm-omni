@@ -255,7 +255,17 @@ class MossTTSCodecDecoder(nn.Module):
         self._initial_stream_chunk_frames: int = self._connector_int("initial_codec_chunk_frames", default=0)
         self._stream_chunk_frames: int = self._connector_int("codec_chunk_frames", default=0)
         self._stream_max_step_frames: int = self._stream_chunk_frames or 100
+        # 50 frames (4 s) of left context brings a stateless chunk decode to
+        # 0.997 correlation with a whole-sequence decode of the same codes;
+        # 15 frames only reaches 0.89, and no context at all 0.78.
+        self._stateless_ctx_frames: int = self._connector_int("codec_left_context_frames", default=0) or 50
         self._stream_req_slots: dict[str, int] = {}
+        # Codecs without a persistent decoder state pool (the v1
+        # MOSS-Audio-Tokenizer used by every MOSS-TTS variant except
+        # Local-v1.5) decode each chunk from scratch; carry a tail of the
+        # previous chunk so the causal stack has left context to condition on.
+        self._supports_stream_session: bool = True
+        self._stateless_ctx: dict[str, torch.Tensor] = {}
         self._async_chunk = bool(getattr(self.vllm_config.model_config, "async_chunk", False))
         self._streaming_graph_batch_sizes = self._streaming_graph_batch_sizes_from_compilation_config()
         self._streaming_graph_frame_sizes = sorted(
@@ -387,7 +397,7 @@ class MossTTSCodecDecoder(nn.Module):
                 continue
             meta = (info.get("meta", {}) if isinstance(info, dict) else {}) or {}
             finished = bool(meta.get("stream_finished", meta.get("finished", False)))
-            streaming_enabled = self._async_chunk
+            streaming_enabled = self._async_chunk and self._supports_stream_session
             if seg.numel() % self._n_vq != 0:
                 logger.warning(
                     "MossTTS codec input length %d not divisible by n_vq %d; skipping.",
@@ -412,6 +422,17 @@ class MossTTSCodecDecoder(nn.Module):
             left_ctx = int(left_ctx)
 
             req_key = self._runtime_request_key(info, meta, i)
+
+            if self._async_chunk and not self._supports_stream_session:
+                prev = self._stateless_ctx.get(req_key)
+                if prev is not None and prev.numel():
+                    codes_nq_t = torch.cat([prev.to(device=device), codes_nq_t], dim=1)
+                    left_ctx = int(prev.shape[1])
+                if finished:
+                    self._stateless_ctx.pop(req_key, None)
+                elif self._stateless_ctx_frames > 0:
+                    keep = min(self._stateless_ctx_frames, int(codes_nq_t.shape[1]))
+                    self._stateless_ctx[req_key] = codes_nq_t[:, -keep:].clone()
 
             if streaming_enabled:
                 streaming_work.append((i, req_key, codes_nq_t, finished))
@@ -616,6 +637,7 @@ class MossTTSCodecDecoder(nn.Module):
         session = self._stream_session
         for req_id in finished_req_ids:
             request_id = str(req_id)
+            self._stateless_ctx.pop(request_id, None)
             slot = self._stream_req_slots.get(request_id)
             if slot is None:
                 continue
@@ -764,6 +786,16 @@ class MossTTSCodecDecoder(nn.Module):
                 lut.numel() * lut.element_size() / (1024**2),
             )
         self._codec = codec
+        self._supports_stream_session = callable(getattr(codec, "initialize_decoder_state_pool", None)) and callable(
+            getattr(codec, "reset_decoder_state_slots", None)
+        )
+        if self._async_chunk and not self._supports_stream_session:
+            logger.warning(
+                "Codec at %s implements no decoder state pool; chunked decode falls back to stateless "
+                "re-decode with %d frames of left context.",
+                codec_path,
+                self._stateless_ctx_frames,
+            )
         inferred_channels = 2 if "v2" in codec_path.lower() else 1
         self._n_channels = int(
             getattr(
@@ -783,7 +815,12 @@ class MossTTSCodecDecoder(nn.Module):
         )
 
         self._configure_decoder_cudagraph(device)
-        if self._async_chunk and self._streaming_graph_batch_sizes and self._streaming_graph_frame_sizes:
+        if (
+            self._async_chunk
+            and self._supports_stream_session
+            and self._streaming_graph_batch_sizes
+            and self._streaming_graph_frame_sizes
+        ):
             self._ensure_stream_session()
 
         # vLLM's track_weights_loading() compares the returned set against

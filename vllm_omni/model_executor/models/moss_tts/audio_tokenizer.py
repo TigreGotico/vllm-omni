@@ -690,7 +690,10 @@ class MossAudioTokenizerModel(PreTrainedModel):
         lengths: torch.Tensor,
     ) -> MossAudioTokenizerDecoderOutput:
         z = self.quantizer.decode_codes(codes)
-        d, d_len = z, lengths
+        # decode_codes() always returns float32; the caller may hold the decoder
+        # stack in a lower precision (vLLM-Omni casts it to bfloat16 on GPU).
+        decoder_dtype = next(self.decoder.parameters()).dtype
+        d, d_len = z.to(dtype=decoder_dtype), lengths
         for m in self.decoder:
             d, d_len = m(d, d_len)
         d, d_len = self._restore_channels_from_codec(d, d_len)
